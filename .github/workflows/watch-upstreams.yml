@@ -1,0 +1,181 @@
+name: Watch upstream updates
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+      timezone: Europe/Budapest
+  workflow_dispatch:
+    inputs:
+      initial_snapshot:
+        description: Optional snapshot.json from the previous monitor for the first main run
+        type: string
+        required: false
+  pull_request:
+    paths:
+      - .github/workflows/watch-upstreams.yml
+      - 'catalog/**'
+      - 'scripts/**'
+      - 'tests/**'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      status: ${{ steps.collect.outputs.status }}
+      artifact: ${{ steps.collect.outputs.artifact }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3 supports SHA-256 repositories
+        with:
+          persist-credentials: false
+
+      - name: Run offline tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Find a previous snapshot
+        id: baseline
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          valid_snapshot() {
+            jq -e '
+              .schemaVersion == 1 and
+              (.observedAtUtc | type == "string" and length > 0) and
+              (.sources | type == "object" and all(.[]; type == "object" and length > 0)) and
+              (.sources.zlib.tag | type == "string" and length > 0) and
+              (.sources.zlib.commit | type == "string" and length > 0) and
+              (.sources.microsoft.visualStudioChannels | type == "object") and
+              (.sources.microsoft.redistributableLinks | type == "object")
+            ' "$1" > /dev/null
+          }
+
+          runs=$(gh api --paginate --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/watch-upstreams.yml/runs" \
+            -f "branch=$GITHUB_REF_NAME" -f status=success -F per_page=100 \
+            --jq '.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch") | .id')
+
+          seed="$RUNNER_TEMP/initial-snapshot.json"
+          jq -j '.inputs.initial_snapshot // ""' "$GITHUB_EVENT_PATH" > "$seed"
+          if [[ -s "$seed" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || -n "$runs" ]]; then
+              echo '::error::An initial snapshot is allowed only on the first manual main run.'
+              exit 1
+            fi
+            if ! valid_snapshot "$seed"; then
+              echo '::error::The initial snapshot has an unsupported structure.'
+              exit 1
+            fi
+            printf 'path=%s\n' "$seed" >> "$GITHUB_OUTPUT"
+            printf '%s\n\n' 'Using the supplied initial snapshot.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          while read -r run_id; do
+            if [[ -z "$run_id" || "$run_id" == "$GITHUB_RUN_ID" ]]; then
+              continue
+            fi
+            # A retry of the publisher alone reuses a previous collection attempt.
+            artifact=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" \
+              -F per_page=100 --jq '
+                [.artifacts[] | select(.expired == false) | .name | select(test("^upstream-monitor-[0-9]+$"))]
+                | max_by(split("-")[-1] | tonumber) // empty')
+            if [[ -z "$artifact" ]]; then
+              continue
+            fi
+            baseline_dir=$(mktemp -d "$RUNNER_TEMP/upstream-baseline.XXXXXX")
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$baseline_dir"
+            snapshot="$baseline_dir/snapshot.json"
+            if valid_snapshot "$snapshot"; then
+              printf 'path=%s\n' "$snapshot" >> "$GITHUB_OUTPUT"
+              printf 'Using %s from workflow run %s.\n\n' "$artifact" "$run_id" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            printf '::warning::Workflow run %s contains an unusable snapshot.\n' "$run_id"
+          done <<< "$runs"
+          if [[ -z "$runs" ]]; then
+            printf '%s\n\n' 'No previous successful monitoring run was found for this branch. This run starts a baseline.'
+          else
+            printf '%s\n\n' 'Earlier snapshots are missing, expired, or unusable. This run starts a baseline.'
+          fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect upstream versions
+        id: collect
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          PREVIOUS_SNAPSHOT: ${{ steps.baseline.outputs.path }}
+          UPSTREAM_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          args=(--output-dir "$RUNNER_TEMP/upstream-monitor")
+          if [[ -n "$PREVIOUS_SNAPSHOT" ]]; then
+            args+=(--previous "$PREVIOUS_SNAPSHOT")
+          fi
+          python3 scripts/Watch-UpstreamUpdates.py "${args[@]}"
+          status=$(jq -er '.status | select(. == "baseline" or . == "changed" or . == "unchanged")' \
+            "$RUNNER_TEMP/upstream-monitor/changes.json")
+          printf 'status=%s\nartifact=upstream-monitor-%s\n' "$status" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Add upstream summary
+        if: always() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure')
+        shell: bash
+        run: |
+          summary="$RUNNER_TEMP/upstream-monitor/summary.md"
+          if [[ -f "$summary" ]]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n' 'The upstream collector did not produce a summary. See the collection step for the error.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload monitoring evidence
+        if: steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.collect.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/upstream-monitor/snapshot.json
+            ${{ runner.temp }}/upstream-monitor/changes.json
+            ${{ runner.temp }}/upstream-monitor/summary.md
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: collect
+    if: >-
+      needs.collect.result == 'success' && needs.collect.outputs.status == 'changed' &&
+      github.repository == 'gisinternals/gisinternals-automation' &&
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Open review issues for upstream changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_ARTIFACT: ${{ needs.collect.outputs.artifact }}
+        run: |
+          report_dir="$RUNNER_TEMP/upstream-monitor"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "$REPORT_ARTIFACT" --dir "$report_dir"
+          python3 scripts/Publish-UpstreamIssues.py --report-dir "$report_dir"

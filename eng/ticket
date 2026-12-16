@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Route ticket commands to this repository's local CaseThread project."""
+
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+
+COMMANDS = {
+    "get", "list", "search", "children", "create", "update", "set-state",
+    "resources", "set-estimate", "record-actual",
+}
+
+
+def fail(code, message, status):
+    print(json.dumps({
+        "schema": "casethread.local-dogfood.response/v1",
+        "profile": "local-dogfood/v1",
+        "ok": False,
+        "error": {"code": code, "message": message},
+    }))
+    return status
+
+
+def load_object(path):
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object in {path}.")
+    return value
+
+
+def absolute_path(config, field):
+    value = config.get(field)
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError(f"Set {field} to an absolute path in the local CaseThread config.")
+    return Path(value)
+
+
+def main(arguments):
+    if not arguments or arguments in (["help"], ["--help"], ["-h"]):
+        print("Usage: eng/ticket " + "|".join(sorted(COMMANDS)) + " [options]")
+        print("       eng/ticket capabilities")
+        return 0
+
+    command, *options = arguments
+    if command not in COMMANDS and command != "capabilities":
+        return fail("invalid_request", "Choose a ticket command listed by eng/ticket help.", 2)
+    if any(option.partition("=")[0] in {"--db", "--project"} for option in options):
+        return fail("invalid_request", "The repository supplies the CaseThread database and project.", 2)
+
+    binding = Path(__file__).resolve().parent / "ticketing" / "project.json"
+    local_config = Path.home() / ".config" / "gisinternals" / "casethread.json"
+    try:
+        project = load_object(binding).get("projectKey")
+        if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", project):
+            raise ValueError(f"Invalid CaseThread project key in {binding}.")
+        config = load_object(local_config)
+        cli = absolute_path(config, "cli")
+        database = absolute_path(config, "dataRoot") / project / "tickets.db"
+    except (OSError, ValueError) as error:
+        return fail("provider_configuration", str(error), 2)
+
+    if not database.is_file():
+        return fail("store_not_found", f"Restore the configured CaseThread database at {database}.", 3)
+
+    operation = [command] if command == "capabilities" else ["ticket", command]
+    project_option = [] if command == "capabilities" else ["--project", project]
+    try:
+        os.execv(cli, [str(cli), *operation, *options, "--db", str(database), *project_option])
+    except OSError as error:
+        return fail("provider_unavailable", f"Could not start the configured CaseThread CLI. {error}", 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

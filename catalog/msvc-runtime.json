@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "repository": "gisinternals/gisinternals-msvc-runtime",
+  "dependsOn": [],
+  "monitor": "microsoft-vc14",
+  "sourceKey": "microsoft",
+  "manifests": {
+    "win-x86": "manifests/vc14/win-x86.json",
+    "win-x64": "manifests/vc14/win-x64.json"
+  },
+  "channels": {
+    "vs2022Current": "https://aka.ms/vs/17/release/channel",
+    "vsStable": "https://aka.ms/vs/stable/channel"
+  },
+  "installerLinks": {
+    "win-x86": "https://aka.ms/vc14/vc_redist.x86.exe",
+    "win-x64": "https://aka.ms/vc14/vc_redist.x64.exe"
+  }
+}
