@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "repository": "gisinternals/gisinternals-zlib",
+  "dependsOn": ["msvc-runtime"],
+  "monitor": "github-release",
+  "sourceKey": "zlib",
+  "upstream": "madler/zlib",
+  "sourceLock": "zlib-source.json"
+}
